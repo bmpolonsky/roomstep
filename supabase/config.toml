@@ -1,0 +1,5 @@
+project_id = "roomstep"
+
+# The function checks the project's signed user JWT with auth.getClaims().
+[functions.roomstep]
+verify_jwt = false

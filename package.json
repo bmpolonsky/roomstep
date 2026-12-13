@@ -1,0 +1,40 @@
+{
+  "name": "@bmpolonsky/roomstep",
+  "version": "0.1.0",
+  "description": "Ordered commands, resumable rooms and host migration for multiplayer games in TypeScript",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./server": {
+      "types": "./dist/server.d.ts",
+      "import": "./dist/server.js"
+    },
+    "./table": {
+      "types": "./dist/table.d.ts",
+      "import": "./dist/table.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
+    "compile": "npm run clean && tsc -p tsconfig.json && node scripts/prepare-edge.mjs",
+    "test": "npm run compile && node --test test/*.test.mjs",
+    "demo": "node examples/demo.mjs",
+    "test:remote": "node examples/check-remote.mjs"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  },
+  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bmpolonsky/roomstep.git"
+  }
+}

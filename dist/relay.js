@@ -1,0 +1,239 @@
+import { check, hash, isObject, json, key, nat, LEASE, MAX_BATCH, MAX_OP, MAX_SKIP, PAGE, ttl, } from "./protocol.js";
+const baseOf = (row) => ({ seq: row.base_seq, tick: row.base_tick, hash: row.digest });
+const atHead = (row, cur) => cur?.seq === row.head && cur.tick === row.tick;
+async function create(tx, uid, msg, room) {
+    check(msg.mode === 'fixed' || msg.mode === 'migrate', 'bad-mode');
+    check(typeof msg.clock === 'boolean' && isObject(msg.seats), 'bad-create');
+    const seats = Object.entries(msg.seats);
+    check(seats.length <= 15 &&
+        seats.every(([name, pass]) => key(name) && name !== msg.seat && key(pass) && pass.length >= 32), 'bad-invites');
+    check(new Set(Object.values(msg.seats)).size === seats.length, 'reused-invite');
+    const creation = await hash(json(msg, 540 * 1024));
+    if (room) {
+        check(room.creator === uid && room.creation_hash === creation, 'room-exists', 409);
+        return room;
+    }
+    const data = json(msg.state);
+    const digest = await hash(data);
+    const row = {
+        id: msg.room,
+        game: msg.game,
+        owner: msg.seat,
+        creator: uid,
+        creation_hash: creation,
+        mode: msg.mode,
+        clock: Number(msg.clock),
+        leader: msg.seat,
+        instance: msg.instance,
+        epoch: 1,
+        lease_until: tx.now + LEASE,
+        expires: tx.now + ttl,
+        head: 0,
+        tick: 0,
+        base_seq: 0,
+        base_tick: 0,
+        digest,
+    };
+    await tx.query('insert into rl_rooms(id,game,owner,creator,creation_hash,mode,clock,leader,instance,epoch,' +
+        'lease_until,expires,head,tick,base_seq,base_tick,digest) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,1,$10,$11,0,0,0,0,$12)', [
+        msg.room,
+        msg.game,
+        msg.seat,
+        uid,
+        creation,
+        msg.mode,
+        row.clock,
+        msg.seat,
+        msg.instance,
+        tx.now + LEASE,
+        tx.now + ttl,
+        digest,
+    ]);
+    await tx.query('insert into rl_frames(room,payload) values ($1,$2)', [msg.room, data]);
+    await tx.query('insert into rl_seats(room,seat,subject) values ($1,$2,$3)', [msg.room, msg.seat, uid]);
+    for (const [name, pass] of seats) {
+        await tx.query('insert into rl_seats(room,seat,ticket_hash) values ($1,$2,$3)', [
+            msg.room,
+            name,
+            await hash(pass),
+        ]);
+    }
+    return row;
+}
+async function admit(tx, uid, msg) {
+    const [seat] = await tx.query('select subject,ticket_hash from rl_seats where room=$1 and seat=$2', [
+        msg.room,
+        msg.seat,
+    ]);
+    check(seat, 'not-member', 403);
+    if (seat.subject === uid)
+        return;
+    check(seat.subject === null && key(msg.invitation) && (await hash(msg.invitation)) === seat.ticket_hash, 'not-member', 403);
+    const existing = await tx.query('select 1 from rl_seats where room=$1 and subject=$2', [msg.room, uid]);
+    check(!existing.length, 'already-seated', 409);
+    await tx.query('update rl_seats set subject=$1,ticket_hash=null where room=$2 and seat=$3', [
+        uid,
+        msg.room,
+        msg.seat,
+    ]);
+}
+async function append(tx, r, msg) {
+    const ids = new Set();
+    const receipts = [];
+    for (const op of msg.ops) {
+        check(isObject(op) && key(op.id) && !ids.has(op.id), 'bad-operation');
+        ids.add(op.id);
+        const body = json(op.body, MAX_OP);
+        const digest = await hash(body);
+        const [old] = await tx.query('select seq,digest from rl_events where room=$1 and seat=$2 and op=$3', [r.id, msg.seat, op.id]);
+        if (old) {
+            check(old.digest === digest, 'id-reused', 409);
+            receipts.push({ id: op.id, seq: old.seq });
+            continue;
+        }
+        check(r.head < 250_000, 'room-full', 409);
+        const seq = ++r.head;
+        await tx.query('insert into rl_events(room,seq,tick,seat,op,digest,payload) values ($1,$2,$3,$4,$5,$6,$7)', [r.id, seq, r.tick, msg.seat, op.id, digest, body]);
+        receipts.push({ id: op.id, seq });
+    }
+    return receipts;
+}
+/** Check the proposed snapshot describes an actual prefix, even if another
+ * player has already appended commands or the clock has advanced. */
+async function checkpoint(tx, r, cur, state) {
+    if (cur.seq < r.base_seq || cur.tick < r.base_tick || (cur.seq === r.base_seq && cur.tick === r.base_tick))
+        return false;
+    const [prev] = await tx.query('select tick from rl_events where room=$1 and seq=$2', [r.id, cur.seq]);
+    const [next] = await tx.query('select tick from rl_events where room=$1 and seq=$2', [
+        r.id,
+        cur.seq + 1,
+    ]);
+    check((prev?.tick ?? 0) <= cur.tick && cur.tick <= (next?.tick ?? r.tick), 'invalid-prefix', 409);
+    const body = json(state);
+    r.digest = await hash(body);
+    await tx.query('update rl_frames set payload=$1 where room=$2', [body, r.id]);
+    // Preserve receipts for all retries, including a lost ACK before a compaction.
+    await tx.query('update rl_events set payload=null where room=$1 and seq>$2 and seq<=$3', [
+        r.id,
+        r.base_seq,
+        cur.seq,
+    ]);
+    r.base_seq = cur.seq;
+    r.base_tick = cur.tick;
+    return true;
+}
+function validate(msg) {
+    check(isObject(msg) &&
+        key(msg.room) &&
+        msg.room.length >= 16 &&
+        key(msg.game) &&
+        key(msg.seat) &&
+        key(msg.instance) &&
+        msg.instance.length >= 16, 'bad-request');
+    if (msg.action === 'create')
+        return;
+    check(msg.action === 'sync' && nat(msg.epoch) && Array.isArray(msg.ops) && msg.ops.length <= MAX_BATCH, 'bad-sync');
+    check(msg.cursor === null || (isObject(msg.cursor) && nat(msg.cursor.seq) && nat(msg.cursor.tick)), 'bad-cursor');
+    check(msg.toTick === undefined || nat(msg.toTick), 'bad-tick');
+}
+/** uid must come from verified authentication, never from the request body. */
+export function relay(store, gate) {
+    return async (uid, msg) => {
+        check(key(uid), 'unauthorized', 401);
+        validate(msg);
+        return store.transaction(msg.room, async (tx) => {
+            const [old] = await tx.query('select * from rl_rooms where id=$1', [msg.room]);
+            if (old)
+                check(Number(old.expires) > tx.now, 'expired', 410);
+            const r = msg.action === 'create' ? await create(tx, uid, msg, old) : old;
+            check(r, 'missing-room', 404);
+            check(r.game === msg.game, 'incompatible-game', 409);
+            let saved = false;
+            let receipts = [];
+            const cur = msg.action === 'sync' ? msg.cursor : null;
+            const owns = () => r.leader === msg.seat && r.instance === msg.instance && Number(r.lease_until) > tx.now;
+            if (msg.action === 'sync') {
+                await admit(tx, uid, msg);
+                check(!cur || (cur.seq <= r.head && cur.tick <= r.tick), 'cursor-ahead', 409);
+                const before = [r.head, r.tick, r.epoch, r.lease_until, r.base_seq, r.base_tick].join('/');
+                // The old leader cannot extend its lease after expiry. Claiming a new
+                // epoch and writing as that leader require separate round trips.
+                if (msg.epoch === r.epoch && owns() && cur) {
+                    if (msg.checkpoint !== undefined)
+                        saved = await checkpoint(tx, r, cur, msg.checkpoint);
+                    if (msg.toTick !== undefined) {
+                        check(r.clock && msg.toTick >= cur.tick && msg.toTick - cur.tick <= MAX_SKIP, 'bad-advance');
+                        r.tick = Math.max(r.tick, msg.toTick);
+                    }
+                    if (Number(r.lease_until) - tx.now <= (LEASE * 2) / 3 && cur.seq >= r.base_seq)
+                        r.lease_until = tx.now + LEASE;
+                }
+                else if (msg.takeOver === true &&
+                    msg.epoch === r.epoch &&
+                    Number(r.lease_until) <= tx.now &&
+                    atHead(r, cur) &&
+                    (r.mode === 'migrate' || r.owner === msg.seat)) {
+                    r.leader = msg.seat;
+                    r.instance = msg.instance;
+                    r.epoch++;
+                    r.lease_until = tx.now + LEASE;
+                }
+                if (gate)
+                    for (const op of msg.ops)
+                        check(isObject(op) && gate(r.game, r.owner, msg.seat, op.body), 'forbidden-command', 403);
+                receipts = await append(tx, r, msg);
+                if (before !== [r.head, r.tick, r.epoch, r.lease_until, r.base_seq, r.base_tick].join('/')) {
+                    await tx.query('update rl_rooms set leader=$1,instance=$2,epoch=$3,lease_until=$4,expires=$5,' +
+                        'head=$6,tick=$7,base_seq=$8,base_tick=$9,digest=$10 where id=$11', [
+                        r.leader,
+                        r.instance,
+                        r.epoch,
+                        Number(r.lease_until),
+                        tx.now + ttl,
+                        r.head,
+                        r.tick,
+                        r.base_seq,
+                        r.base_tick,
+                        r.digest,
+                        r.id,
+                    ]);
+                }
+            }
+            const base = baseOf(r);
+            let frame;
+            if (!cur || cur.seq < base.seq || cur.tick < base.tick) {
+                const [row] = await tx.query('select payload from rl_frames where room=$1', [
+                    r.id,
+                ]);
+                check(row, 'missing-frame', 500);
+                frame = { ...base, state: JSON.parse(row.payload) };
+            }
+            const start = frame?.seq ?? cur.seq;
+            const rows = start === r.head
+                ? []
+                : await tx.query('select seq,tick,seat,op,payload from rl_events where room=$1 and seq>$2 order by seq limit $3', [r.id, start, PAGE]);
+            const entries = rows.map((e) => {
+                check(e.payload !== null, 'journal-gap', 500);
+                return { seq: e.seq, tick: e.tick, seat: e.seat, id: e.op, body: JSON.parse(e.payload) };
+            });
+            return {
+                room: r.id,
+                game: r.game,
+                seat: msg.seat,
+                owner: r.owner,
+                leader: r.leader,
+                epoch: r.epoch,
+                mine: owns(),
+                expired: Number(r.lease_until) <= tx.now,
+                mode: r.mode,
+                clock: !!r.clock,
+                head: { seq: r.head, tick: r.tick },
+                base,
+                frame,
+                entries,
+                receipts,
+                saved,
+            };
+        });
+    };
+}
