@@ -74,6 +74,10 @@ export class Session {
             }),
         };
     }
+    get activeGeneration() {
+        const presence = this.last?.presence;
+        return presence && !presence.missing.length ? presence.generation : undefined;
+    }
     get pending() {
         return this.queue.map((op) => op.id);
     }
@@ -92,9 +96,9 @@ export class Session {
         else {
             check(this.queue.length < 256, 'outbox-full', 409);
             const op = { id, body };
-            const presence = this.last?.presence;
-            if (presence && !presence.missing.length)
-                op.generation = presence.generation;
+            const generation = this.activeGeneration;
+            if (generation !== undefined)
+                op.generation = generation;
             this.replace([...this.queue, op]);
             this.wake?.();
         }
@@ -105,7 +109,13 @@ export class Session {
         this.replace(this.queue.filter((o) => o.id !== id));
     }
     base() {
-        return { room: this.member.room, seat: this.member.seat, game: this.model.game, instance: this.instance };
+        return {
+            room: this.member.room,
+            seat: this.member.seat,
+            game: this.model.game,
+            instance: this.instance,
+            ...(this.model.advance && { generation: this.last?.presence?.generation ?? 0 }),
+        };
     }
     async call(request) {
         check(!this.closed, 'closed', 410);
@@ -113,6 +123,16 @@ export class Session {
         const r = await this.link(request, ctrl.signal);
         check(!this.closed, 'closed', 410);
         return r;
+    }
+    // Follow up without repeating any commands, elapsed time or checkpoint.
+    async refresh(reply, cursor, takeOver = false) {
+        const req = { ...this.base(), action: 'sync', cursor, epoch: reply.epoch, ops: [], takeOver };
+        if (reply.presence) {
+            req.generation = reply.presence.generation;
+            req.acknowledgedAt = reply.presence.checkedAt;
+        }
+        const next = await this.call(req);
+        return { ...next, receipts: reply.receipts, saved: reply.saved };
     }
     serial(work) {
         const result = this.chain.then(work);
@@ -136,6 +156,9 @@ export class Session {
         });
     }
     sync(options = {}) {
+        // Capture intent before serialization. An earlier queued sync can finish
+        // a pause before this request is sent, invalidating its elapsed steps.
+        const generation = this.activeGeneration;
         return this.serial(async () => {
             const count = options.steps ?? 0;
             check(nat(count) && count <= MAX_SKIP && (!count || this.model.advance), 'bad-advance');
@@ -151,14 +174,18 @@ export class Session {
             };
             if (!this.last && this.member.invitation)
                 req.invitation = this.member.invitation;
-            const presence = this.last?.presence;
-            if (presence)
-                req.generation = presence.generation;
-            if (canLead && count && !presence?.missing.length)
+            if (this.last?.presence)
+                req.acknowledgedAt = this.last.presence.checkedAt;
+            const sameRun = !this.last?.presence || (generation !== undefined && generation === this.activeGeneration);
+            if (canLead && count && sameRun)
                 req.toTick = this.tick + count;
             if (canLead && options.checkpoint)
                 req.checkpoint = this.model.encode(this.state);
             let reply = await this.call(req);
+            // After a long outage, prove the return path works before resuming.
+            // At most one confirmation per sync, even on a very slow connection.
+            if (reply.presence?.missing.includes(this.member.seat))
+                reply = await this.refresh(reply, cur, req.takeOver);
             // Compare hashes only when the local cursor identifies the same instant.
             const proof = reply.base;
             const changed = this.last?.base.seq !== proof.seq ||
@@ -172,14 +199,7 @@ export class Session {
                     (await hash(json(this.model.encode(this.state)))) !== proof.hash) {
                     this.reload = true;
                     this.repairs++;
-                    const repaired = await this.call({
-                        ...this.base(),
-                        action: 'sync',
-                        cursor: null,
-                        epoch: reply.epoch,
-                        ops: [],
-                    });
-                    reply = { ...repaired, receipts: reply.receipts, saved: reply.saved };
+                    reply = await this.refresh(reply, null);
                 }
             }
             await this.accept(reply);
@@ -242,7 +262,7 @@ export class Session {
         check(Number.isFinite(idle) && idle >= period, 'bad-idle-period');
         check(Number.isFinite(period) && period >= 25 && Number.isFinite(step) && step >= 1, 'bad-period');
         this.running = true;
-        let timer, stopped = false, failures = 0, clock = Date.now(), activeAt = clock;
+        let timer, stopped = false, failures = 0, clock = Date.now(), clockGeneration = this.activeGeneration, activeAt = clock;
         const stop = () => {
             if (stopped)
                 return;
@@ -257,23 +277,24 @@ export class Session {
                 return;
             timer = undefined;
             const now = Date.now(), prev = this.status;
-            const steps = this.model.advance && prev.mine && prev.caughtUp && !prev.paused
+            const sameRun = !prev.paused && clockGeneration === this.activeGeneration;
+            const steps = this.model.advance && prev.mine && prev.caughtUp && sameRun
                 ? Math.max(0, Math.min(MAX_SKIP, Math.floor((now - clock) / step)))
                 : 0;
             let wait = period;
             try {
                 const due = now - this.savedAt >= (options.checkpointMs ?? 15000);
                 const dirty = prev.seq !== (this.last?.base.seq ?? 0) || prev.tick !== (this.last?.base.tick ?? 0);
-                const generation = this.last?.presence?.generation;
                 const next = await this.sync({ steps, checkpoint: due && dirty, takeOver: options.takeOver });
                 if (stopped || this.closed)
                     return;
-                if (prev.paused || next.paused || generation !== this.last?.presence?.generation)
+                if (prev.paused || next.paused || clockGeneration !== this.activeGeneration)
                     clock = Date.now();
                 else if (!prev.mine || !next.mine || steps === MAX_SKIP || prev.epoch !== next.epoch)
                     clock = now;
                 else
                     clock += steps * step;
+                clockGeneration = this.activeGeneration;
                 failures = 0;
                 if (prev.pending || prev.seq !== next.seq || prev.epoch !== next.epoch)
                     activeAt = now;

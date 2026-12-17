@@ -248,3 +248,191 @@ test('automatic pumping resumes with one fresh interval and no catch-up', async 
   assert.equal(a.status.paused, false)
   assert.equal((await advance(200)).tick, frozen + 4)
 })
+
+test('steps queued together during a pause cannot advance a resumed room', async (t) => {
+  const { a, b, timer } = await duel(t)
+  timer.now += 5000
+  await a.sync()
+  timer.now += 4500
+  const frozen = await a.sync()
+  assert.equal(frozen.paused, true)
+  await b.sync()
+  // The first request observes the resume. The other two were already scheduled.
+  const pending = Array.from({ length: 3 }, () => a.sync({ steps: 10 }))
+  const results = await Promise.all(pending)
+  assert.deepEqual(results.map((s) => s.tick), Array(3).fill(frozen.tick))
+  assert.equal((await a.sync({ steps: 2 })).tick, frozen.tick + 2)
+})
+
+test('queued advances keep their original generation even if the clock owner missed the pause', async (t) => {
+  const { a, b, timer } = await duel(t)
+  timer.now += 5000
+  await a.sync()
+  timer.now += 4500
+  await b.sync()
+  assert.equal(a.status.paused, false)
+  const frozen = a.status.tick
+  await Promise.all([a.sync(), a.sync({ steps: 15 }), a.sync({ steps: 15 })])
+  assert.equal(a.status.tick, frozen)
+  await Promise.all([a.sync({ steps: 2 }), a.sync({ steps: 3 })])
+  assert.equal(a.status.tick, frozen + 5)
+})
+
+test('an incompatible client cannot create a presence room or consume its invitation', async (t) => {
+  const env = setup(undefined, undefined, presence)
+  t.after(() => env.store.close())
+  const seats = invitations('a', ['b'])
+  const legacy = (user, seat) => new Session(counter, (req) => {
+    const { generation, ...old } = req
+    return env.link(user)(old)
+  }, seat)
+  await assert.rejects(legacy('old', seats.owner).create(start(), seats.seats), /incompatible-room/)
+  const a = env.client('alice', seats.owner)
+  await a.create(start(), seats.seats)
+  await assert.rejects(legacy('old', seats.guests[0]).sync(), /incompatible-room/)
+  assert.deepEqual((await a.sync()).missing, ['b'])
+  const b = env.client('bob', seats.guests[0])
+  await b.sync()
+  b.send(2)
+  await b.sync()
+  await a.sync()
+  assert.equal(a.state.total, 2)
+})
+
+test('manual sync between automatic polls cannot carry elapsed pause time into the next tick', async (t) => {
+  const { a, b, timer } = await duel(t, () => ({ timeoutMs: 100 }))
+  t.after(() => a.close())
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: timer.now })
+  let next = Promise.withResolvers()
+  a.run({
+    intervalMs: 200,
+    stepMs: 50,
+    onUpdate: (s) => next.resolve(s),
+    onError: (e) => next.reject(e),
+  })
+  await next.promise
+  const advance = (ms) => {
+    timer.now += ms
+    t.mock.timers.tick(ms)
+  }
+  advance(100)
+  const frozen = await a.sync()
+  assert.equal(frozen.paused, true)
+  advance(90)
+  await b.sync()
+  assert.equal((await a.sync()).paused, false)
+  next = Promise.withResolvers()
+  advance(10)
+  assert.equal((await next.promise).tick, frozen.tick)
+})
+
+for (const lost of ['a', 'b']) {
+  test('requests without replies cannot keep seat ' + lost + ' present or hold the lease', async (t) => {
+    const env = setup(undefined, undefined, presence)
+    t.after(() => env.store.close())
+    const room = invitations('a', ['b'])
+    let drop = false
+    const player = (seat) => {
+      const send = env.link(seat.seat)
+      return new Session(counter, async (req) => {
+        const reply = await send(req)
+        if (drop && seat.seat === lost) throw Error('downlink offline')
+        return reply
+      }, seat)
+    }
+    const a = player(room.owner)
+    const b = player(room.guests[0])
+    await a.create(start(), room.seats, 'migrate')
+    await b.sync()
+    await a.sync()
+    const [blocked, live] = lost === 'a' ? [a, b] : [b, a]
+    drop = true
+    let frozen
+    for (let i = 1; i <= 30; i++) {
+      env.timer.now += 1000
+      await assert.rejects(blocked.sync(), /downlink offline/)
+      const status = await live.sync({ steps: 20 })
+      if (i >= 11) {
+        assert.deepEqual(status.missing, [lost])
+        frozen ??= status.tick
+        assert.equal(status.tick, frozen)
+      }
+    }
+    assert.equal(live.status.mine, true)
+    drop = false
+    assert.equal((await blocked.sync()).paused, false)
+    assert.equal((await live.sync({ steps: 20 })).tick, frozen)
+    await live.sync({ steps: 3 })
+    await blocked.sync()
+    assert.equal(live.status.tick, frozen + 3)
+    assert.deepEqual(live.state, blocked.state)
+  })
+}
+
+test('a delayed packet from an absent seat cannot by itself unpause the room', async (t) => {
+  const { a, b, timer, link } = await duel(t)
+  const post = link('bob')
+  let packet
+  const delayed = new Session(counter, async (req) => {
+    packet = structuredClone(req)
+    return post(req)
+  }, b.member)
+  await delayed.sync()
+  await delayed.sync()
+  timer.now += 5000
+  await a.sync()
+  timer.now += 4500
+  const frozen = await a.sync()
+  assert.equal(frozen.paused, true)
+  await post(packet)
+  const hold = await a.sync()
+  assert.deepEqual(hold.missing, ['b'])
+  assert.equal((await a.sync({ steps: 20 })).tick, frozen.tick)
+  await delayed.sync()
+  assert.equal((await a.sync()).paused, false)
+})
+
+test('lost confirmation reply retries the original receipts without duplicating controls', async (t) => {
+  const { a, b, timer, link } = await duel(t)
+  const post = link('bob')
+  const calls = []
+  const guest = new Session(counter, async (req) => {
+    calls.push(req)
+    const reply = await post(req)
+    if (calls.length === 3) throw Error('confirmation reply lost')
+    return reply
+  }, b.member)
+  await guest.sync()
+  assert.equal(calls.length, 1)
+  timer.now += 5000
+  await a.sync()
+  timer.now += 4500
+  assert.equal((await a.sync()).paused, true)
+  guest.send(8, 'stale')
+  guest.send(-1, 'resign')
+  await assert.rejects(guest.sync(), /confirmation reply lost/)
+  assert.deepEqual(calls[2].ops, [])
+  assert.equal(calls[2].toTick, undefined)
+  assert.equal(calls[2].checkpoint, undefined)
+  assert.deepEqual(guest.pending, ['stale', 'resign'])
+  const retry = await guest.sync()
+  assert.equal(retry.pending, 0)
+  assert.deepEqual(retry.skipped, ['stale'])
+  assert.equal(retry.seq, 1)
+  await a.sync()
+  assert.equal(a.state.total, -1)
+  assert.deepEqual(a.state, guest.state)
+})
+
+test('a slow return path stays paused and triggers at most one extra confirmation', async (t) => {
+  const { b, timer, link } = await duel(t)
+  const post = link('bob')
+  let calls = 0
+  const guest = new Session(counter, (req) => {
+    calls++
+    timer.now += timeoutMs
+    return post(req)
+  }, b.member)
+  assert.equal((await guest.sync()).paused, true)
+  assert.equal(calls, 2)
+})

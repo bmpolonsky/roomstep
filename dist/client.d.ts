@@ -82,6 +82,7 @@ export declare class Session<S, C> {
     } | undefined);
     get state(): S;
     get status(): Status;
+    private get activeGeneration();
     get pending(): string[];
     private replace;
     /** Check status.skipped for terminal pause rejections. Game rules decide legality. */
@@ -90,6 +91,7 @@ export declare class Session<S, C> {
     discard(id: string): void;
     private base;
     private call;
+    private refresh;
     private serial;
     create(initial: S, seats: Record<string, string>, mode?: Mode): Promise<Status>;
     sync(options?: Step): Promise<Status>;

@@ -183,7 +183,16 @@ async function observe(
   const self = rows.find((row) => row.seat === msg.seat)
   check(self, 'missing-seat', 500)
   const away = (row: Heartbeat) => row.seen === null || tx.now - Number(row.seen) >= timeoutMs
-  if (self.seen === null || tx.now - Number(self.seen) >= writeIntervalMs) {
+  // Repeated requests can still arrive when all responses are being lost.
+  // Only a recent reply issued at or after the last write renews presence.
+  const ack = msg.action === 'sync' ? msg.acknowledgedAt : undefined
+  const confirmed =
+    ack !== undefined &&
+    Number.isSafeInteger(ack) &&
+    ack >= Number(self.seen) &&
+    ack <= tx.now &&
+    tx.now - ack < timeoutMs
+  if (self.seen === null || (confirmed && tx.now - Number(self.seen) >= writeIntervalMs)) {
     if (away(self)) self.revision = (self.revision ?? 0) + 1
     self.seen = tx.now
     await tx.query(
@@ -194,6 +203,7 @@ async function observe(
   }
   return {
     presence: {
+      checkedAt: tx.now,
       generation: rows.reduce((sum, row) => sum + (row.revision ?? 0), 0),
       missing: rows.filter(away).map((row) => row.seat).sort(),
     },
@@ -324,16 +334,20 @@ export function relay(store: Store, gate?: Gate, policy?: PresencePolicy) {
       const cur = msg.action === 'sync' ? msg.cursor : null
       const owns = () =>
         r.leader === msg.seat && r.instance === msg.instance && Number(r.lease_until) > tx.now
-      if (msg.action === 'sync') await admit(tx, uid, msg)
       const options = r.clock ? policy?.(r.game) : undefined
+      // Older clients would silently lose every command and could hold the
+      // clock lease indefinitely. Reject before redeeming the invitation.
+      if (options) check(nat(msg.generation), 'incompatible-room', 409)
+      if (msg.action === 'sync') await admit(tx, uid, msg)
       const observation = options && (await observe(tx, msg, !old, options))
       const presence = observation?.presence
+      const present = !presence?.missing.includes(msg.seat)
       if (msg.action === 'sync') {
         check(!cur || (cur.seq <= r.head && cur.tick <= r.tick), 'cursor-ahead', 409)
         const before = [r.head, r.tick, r.epoch, r.lease_until, r.base_seq, r.base_tick].join('/')
         // The old leader cannot extend its lease after expiry. Claiming a new
         // epoch and writing as that leader require separate round trips.
-        if (msg.epoch === r.epoch && owns() && cur) {
+        if (present && msg.epoch === r.epoch && owns() && cur) {
           if (msg.checkpoint !== undefined) saved = await checkpoint(tx, r, cur, msg.checkpoint)
           if (msg.toTick !== undefined) {
             check(r.clock && msg.toTick >= cur.tick && msg.toTick - cur.tick <= MAX_SKIP, 'bad-advance')
@@ -343,6 +357,7 @@ export function relay(store: Store, gate?: Gate, policy?: PresencePolicy) {
           if (Number(r.lease_until) - tx.now <= (LEASE * 2) / 3 && cur.seq >= r.base_seq)
             r.lease_until = tx.now + LEASE
         } else if (
+          present &&
           msg.takeOver === true &&
           msg.epoch === r.epoch &&
           Number(r.lease_until) <= tx.now &&

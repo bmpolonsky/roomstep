@@ -5,6 +5,8 @@ export interface Cursor {
     tick: number;
 }
 export interface Presence {
+    /** Server time of this response, echoed by the next exchange. */
+    checkedAt: number;
     /** Changes when a seat joins or returns after a timeout, independently of the clock lease. */
     generation: number;
     missing: string[];
@@ -27,6 +29,8 @@ export interface RequestBase {
     game: string;
     seat: string;
     instance: string;
+    /** Clocked clients send zero before learning the current presence generation. */
+    generation?: number;
 }
 export interface Create extends RequestBase {
     action: 'create';
@@ -37,13 +41,14 @@ export interface Create extends RequestBase {
 }
 export interface Pull extends RequestBase {
     action: 'sync';
+    /** From the last received response, never a client wall clock. */
+    acknowledgedAt?: number;
     invitation?: string;
     epoch: number;
     cursor: Cursor | null;
     ops: Operation[];
     takeOver?: boolean;
     toTick?: number;
-    generation?: number;
     checkpoint?: unknown;
 }
 export type Request = Create | Pull;

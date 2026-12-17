@@ -90,13 +90,16 @@ const presence: PresencePolicy = game => game === 'duel.v2' ? {
 const serve = handler({ ...serverOptions, presence })
 ```
 
-Use a new game ID when enabling this for an existing game. Upgrade both clients and the relay together. Keep the policy stable for the lifetime of each room. Older clients lack the generation used to distinguish current inputs from delayed retries. If you call the relay directly, pass the policy as the third argument to `relay(store, gate, presence)`.
+Use a new game ID when enabling this for an existing game. Upgrade both clients and the relay together. Keep the policy stable for the lifetime of each room. An older client receives `incompatible-room` before it can claim an invitation in a room with this policy. Rooms without the policy still accept older clients. If you call the relay directly, pass the policy as the third argument to `relay(store, gate, presence)`.
 
-- Each authenticated exchange refreshes one seat using the transaction clock. Every invited seat is required, including guests who have yet to join. The server checks for missing seats on each exchange. An optional `writeIntervalMs` coalesces heartbeat writes. It defaults to zero and must be shorter than the timeout. With a 3000 ms write interval the last recorded heartbeat can be up to 3 seconds older than the last request.
+`Session` handles the wire fields automatically. Custom clients send `generation: 0` on creation and first sync, then echo `presence.generation` and `presence.checkedAt` as `generation` and `acknowledgedAt` on each sync. Record the active generation on each operation at enqueue time and preserve it across retries. Leave it absent on operations queued while paused.
+
+- Every invited seat is required, including guests who have yet to join. The first contact registers the seat. Subsequent requests acknowledge a recent server response. This lets the relay pause even when requests keep arriving but the player receives no replies. After a timeout, `Session.sync()` can make one extra confirmation request before play resumes. Keep the timeout comfortably above your polling interval and round-trip time.
+- The timeout starts at the last recorded heartbeat. Set `writeIntervalMs` to coalesce writes. It defaults to zero and must be shorter than the timeout. A 3000 ms interval can make the last recorded heartbeat up to 3 seconds older than the last successful exchange.
 - Read `session.status.paused` and `session.status.missing` to show a waiting screen and disable ordinary input. Keep syncing. Clock leases, migration, checkpoints and reconnection continue on pause. The automatic loop discards elapsed pause time. Manual schedulers should reset their elapsed-time accumulator on resume.
 - The server drops ordinary commands while paused. It also drops commands queued before a disconnect or during a pause if delivered after everyone returns. A skipped command clears from the outbox and appears in `status.skipped` for that exchange. Its receipt has `seq: 0` and `skipped: 'paused'`. Accepted and skipped IDs retain their original outcome on retry and count toward the room limit. Skipped commands never reach the game journal.
 - Allow only control messages that remain valid across a disconnect. The standard `gate` always checks authorization. Handle explicit resignation and any ready messages in the game model. If your lobby requires control messages before all seats join, include them in `allowWhilePaused`.
-- Network presence means a seat can reach the server. For games that require a successful first render, also wait for a ready command from each renderer before advancing the simulation. Event-only rooms ignore the policy.
+- Network presence checks communication in both directions. For games that require a successful first render, also wait for a ready command from each renderer before advancing the simulation. Event-only rooms ignore the policy.
 
 ## Run the relay
 
@@ -136,4 +139,4 @@ where expires < floor(extract(epoch from now()) * 1000)::bigint;
 
 ## Development
 
-Run `npm install` and `npm test` on Node 24. Tests exercise retries, reconnects, concurrent claims, compaction and conflicting edits with SQLite. Commit regenerated `dist` alongside source changes. Check `git diff --exit-code -- dist` after testing.
+Run `npm install` and `npm test` on Node 24. Tests exercise retries, reconnects, concurrent claims, compaction and conflicting edits with SQLite. Run `node --test test/presence.stress.mjs` for 24 reproducible scenarios with interrupted requests, lost replies and host migration. Commit regenerated `dist` alongside source changes. Check `git diff --exit-code -- dist` after testing.
