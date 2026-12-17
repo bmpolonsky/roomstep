@@ -4,7 +4,16 @@ export interface Cursor {
     seq: number;
     tick: number;
 }
+export interface Presence {
+    /** Server time of this response, echoed by the next exchange. */
+    checkedAt: number;
+    /** Changes when a seat joins or returns after a timeout, independently of the clock lease. */
+    generation: number;
+    missing: string[];
+}
 export interface Operation {
+    /** Captured when enqueued, never refreshed by retries. */
+    generation?: number;
     id: string;
     body: unknown;
 }
@@ -20,6 +29,8 @@ export interface RequestBase {
     game: string;
     seat: string;
     instance: string;
+    /** Clocked clients send zero before learning the current presence generation. */
+    generation?: number;
 }
 export interface Create extends RequestBase {
     action: 'create';
@@ -30,6 +41,8 @@ export interface Create extends RequestBase {
 }
 export interface Pull extends RequestBase {
     action: 'sync';
+    /** From the last received response, never a client wall clock. */
+    acknowledgedAt?: number;
     invitation?: string;
     epoch: number;
     cursor: Cursor | null;
@@ -56,9 +69,12 @@ export interface Report {
     };
     frame?: Frame;
     entries: Entry[];
+    presence?: Presence;
+    /** seq=0 is a final negative receipt. There is no corresponding journal entry. */
     receipts: {
         id: string;
         seq: number;
+        skipped?: 'paused';
     }[];
     saved: boolean;
 }

@@ -17,13 +17,14 @@ export const counter = {
     s.integral += n * s.total
   },
 }
-export function setup(filename, timer = { now: 1234567 }) {
+export function setup(filename, timer = { now: 1234567 }, presence) {
   const store = sqlite(filename, () => timer.now)
   const origin = 'https://test.example'
   const serve = handler({
     store,
     origins: [origin],
     gate: tableGate,
+    presence,
     validateFrame: publicFrame,
     identify: async (bearer) => (bearer === 'reject' ? null : bearer),
   })

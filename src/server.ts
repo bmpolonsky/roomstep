@@ -1,5 +1,5 @@
 import { check, RoomError, type Request as Message } from './protocol.ts'
-import { relay, type Gate, type Store } from './relay.ts'
+import { relay, type Gate, type PresencePolicy, type Store } from './relay.ts'
 export * from './relay.ts'
 
 /** PostgreSQL adapter. Transactional advisory locks also serialize simultaneous
@@ -34,6 +34,7 @@ export interface ServerOptions {
   identify(accessToken: string): Promise<string | null>
   allowCreate?: (uid: string, msg: Extract<Message, { action: 'create' }>) => boolean
   gate?: Gate
+  presence?: PresencePolicy
   validateFrame?: (game: string, state: unknown) => boolean
 }
 const limit = 640 * 1024
@@ -62,7 +63,7 @@ async function readJson(req: Request) {
 }
 
 export function handler(options: ServerOptions) {
-  const serve = relay(options.store, options.gate)
+  const serve = relay(options.store, options.gate, options.presence)
   return async (req: Request): Promise<Response> => {
     const headers = new Headers({ 'cache-control': 'no-store', vary: 'Origin' })
     try {

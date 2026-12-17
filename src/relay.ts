@@ -13,6 +13,7 @@ import {
   ttl,
   type Request,
   type Report,
+  type Presence,
   type Create,
   type Pull,
   type Cursor,
@@ -142,7 +143,83 @@ async function admit(tx: Transaction, uid: string, msg: Pull) {
   ])
 }
 
-async function append(tx: Transaction, r: Row, msg: Pull): Promise<Report['receipts']> {
+export type Gate = (game: string, owner: string, seat: string, body: unknown) => boolean
+
+export interface PresenceOptions {
+  timeoutMs: number
+  /** Coalesce heartbeat writes. Detection may occur this much earlier than the last request. */
+  writeIntervalMs?: number
+  /** Exempt control commands only. The normal authorization gate still runs first. */
+  allowWhilePaused?: Gate
+}
+export type PresencePolicy = (game: string) => PresenceOptions | undefined
+
+type Heartbeat = {
+  seat: string
+  seen: number | string | null
+  revision: number | null
+  discarded: number | null
+}
+type Observation = { presence: Presence; discarded: number }
+
+// Only an admitted seat can refresh its own heartbeat. Sum monotone seat revisions
+// to fence old operations even if a client never observed the pause itself.
+async function observe(
+  tx: Transaction,
+  msg: Request,
+  creating: boolean,
+  { timeoutMs, writeIntervalMs = 0 }: PresenceOptions,
+): Promise<Observation> {
+  check(nat(timeoutMs) && nat(writeIntervalMs) && writeIntervalMs < timeoutMs, 'invalid-presence', 500)
+  // A store that batches writes may not see the new seats until commit.
+  const rows: Heartbeat[] =
+    creating && msg.action === 'create'
+      ? [msg.seat, ...Object.keys(msg.seats)].map((seat) => ({ seat, seen: null, revision: null, discarded: 0 }))
+      : await tx.query<Heartbeat>(
+          'select s.seat,p.seen,p.revision,p.discarded from rl_seats s left join rl_presence p ' +
+            'on p.room=s.room and p.seat=s.seat where s.room=$1',
+          [msg.room],
+        )
+  const self = rows.find((row) => row.seat === msg.seat)
+  check(self, 'missing-seat', 500)
+  const away = (row: Heartbeat) => row.seen === null || tx.now - Number(row.seen) >= timeoutMs
+  // Repeated requests can still arrive when all responses are being lost.
+  // Only a recent reply issued at or after the last write renews presence.
+  const ack = msg.action === 'sync' ? msg.acknowledgedAt : undefined
+  const confirmed =
+    ack !== undefined &&
+    Number.isSafeInteger(ack) &&
+    ack >= Number(self.seen) &&
+    ack <= tx.now &&
+    tx.now - ack < timeoutMs
+  if (self.seen === null || (confirmed && tx.now - Number(self.seen) >= writeIntervalMs)) {
+    if (away(self)) self.revision = (self.revision ?? 0) + 1
+    self.seen = tx.now
+    await tx.query(
+      'insert into rl_presence(room,seat,seen,revision) values ($1,$2,$3,$4) ' +
+        'on conflict(room,seat) do update set seen=excluded.seen,revision=excluded.revision',
+      [msg.room, msg.seat, tx.now, self.revision],
+    )
+  }
+  return {
+    presence: {
+      checkedAt: tx.now,
+      generation: rows.reduce((sum, row) => sum + (row.revision ?? 0), 0),
+      missing: rows.filter(away).map((row) => row.seat).sort(),
+    },
+    discarded: rows.reduce((sum, row) => sum + (row.discarded ?? 0), 0),
+  }
+}
+
+async function append(
+  tx: Transaction,
+  r: Row,
+  msg: Pull,
+  observation?: Observation,
+  allowWhilePaused?: Gate,
+): Promise<Report['receipts']> {
+  const presence = observation?.presence
+  let dropped = 0
   const ids = new Set<string>()
   const receipts: Report['receipts'] = []
   for (const op of msg.ops) {
@@ -151,15 +228,32 @@ async function append(tx: Transaction, r: Row, msg: Pull): Promise<Report['recei
     const body = json(op.body, MAX_OP)
     const digest = await hash(body)
     const [old] = await tx.query<Item>(
-      'select seq,digest from rl_events where room=$1 and seat=$2 and op=$3',
+      'select seq,digest from rl_events where room=$1 and seat=$2 and op=$3' +
+        (presence ? ' union all select 0,digest from rl_paused_ops where room=$1 and seat=$2 and op=$3' : ''),
       [r.id, msg.seat, op.id],
     )
     if (old) {
       check(old.digest === digest, 'id-reused', 409)
-      receipts.push({ id: op.id, seq: old.seq })
+      receipts.push(old.seq ? { id: op.id, seq: old.seq } : { id: op.id, seq: 0, skipped: 'paused' })
       continue
     }
-    check(r.head < 250_000, 'room-full', 409)
+    // Both kinds of receipts share the existing room storage budget.
+    check(r.head + (observation?.discarded ?? 0) + dropped < 250_000, 'room-full', 409)
+    if (
+      presence &&
+      (presence.missing.length || op.generation !== presence.generation) &&
+      !allowWhilePaused?.(r.game, r.owner, msg.seat, op.body)
+    ) {
+      await tx.query('insert into rl_paused_ops(room,seat,op,digest) values ($1,$2,$3,$4)', [
+        r.id,
+        msg.seat,
+        op.id,
+        digest,
+      ])
+      dropped++
+      receipts.push({ id: op.id, seq: 0, skipped: 'paused' })
+      continue
+    }
     const seq = ++r.head
     await tx.query(
       'insert into rl_events(room,seq,tick,seat,op,digest,payload) values ($1,$2,$3,$4,$5,$6,$7)',
@@ -167,6 +261,12 @@ async function append(tx: Transaction, r: Row, msg: Pull): Promise<Report['recei
     )
     receipts.push({ id: op.id, seq })
   }
+  if (dropped)
+    await tx.query('update rl_presence set discarded=discarded+$1 where room=$2 and seat=$3', [
+      dropped,
+      r.id,
+      msg.seat,
+    ])
   return receipts
 }
 
@@ -218,10 +318,8 @@ function validate(msg: Request) {
   check(msg.toTick === undefined || nat(msg.toTick), 'bad-tick')
 }
 
-export type Gate = (game: string, owner: string, seat: string, body: unknown) => boolean
-
 /** uid must come from verified authentication, never from the request body. */
-export function relay(store: Store, gate?: Gate) {
+export function relay(store: Store, gate?: Gate, policy?: PresencePolicy) {
   return async (uid: string, msg: Request): Promise<Report> => {
     check(key(uid), 'unauthorized', 401)
     validate(msg)
@@ -236,21 +334,30 @@ export function relay(store: Store, gate?: Gate) {
       const cur = msg.action === 'sync' ? msg.cursor : null
       const owns = () =>
         r.leader === msg.seat && r.instance === msg.instance && Number(r.lease_until) > tx.now
+      const options = r.clock ? policy?.(r.game) : undefined
+      // Older clients would silently lose every command and could hold the
+      // clock lease indefinitely. Reject before redeeming the invitation.
+      if (options) check(nat(msg.generation), 'incompatible-room', 409)
+      if (msg.action === 'sync') await admit(tx, uid, msg)
+      const observation = options && (await observe(tx, msg, !old, options))
+      const presence = observation?.presence
+      const present = !presence?.missing.includes(msg.seat)
       if (msg.action === 'sync') {
-        await admit(tx, uid, msg)
         check(!cur || (cur.seq <= r.head && cur.tick <= r.tick), 'cursor-ahead', 409)
         const before = [r.head, r.tick, r.epoch, r.lease_until, r.base_seq, r.base_tick].join('/')
         // The old leader cannot extend its lease after expiry. Claiming a new
         // epoch and writing as that leader require separate round trips.
-        if (msg.epoch === r.epoch && owns() && cur) {
+        if (present && msg.epoch === r.epoch && owns() && cur) {
           if (msg.checkpoint !== undefined) saved = await checkpoint(tx, r, cur, msg.checkpoint)
           if (msg.toTick !== undefined) {
             check(r.clock && msg.toTick >= cur.tick && msg.toTick - cur.tick <= MAX_SKIP, 'bad-advance')
-            r.tick = Math.max(r.tick, msg.toTick)
+            if (!presence || (!presence.missing.length && msg.generation === presence.generation))
+              r.tick = Math.max(r.tick, msg.toTick)
           }
           if (Number(r.lease_until) - tx.now <= (LEASE * 2) / 3 && cur.seq >= r.base_seq)
             r.lease_until = tx.now + LEASE
         } else if (
+          present &&
           msg.takeOver === true &&
           msg.epoch === r.epoch &&
           Number(r.lease_until) <= tx.now &&
@@ -265,7 +372,7 @@ export function relay(store: Store, gate?: Gate) {
         if (gate)
           for (const op of msg.ops)
             check(isObject(op) && gate(r.game, r.owner, msg.seat, op.body), 'forbidden-command', 403)
-        receipts = await append(tx, r, msg)
+        receipts = await append(tx, r, msg, observation, options?.allowWhilePaused)
         if (before !== [r.head, r.tick, r.epoch, r.lease_until, r.base_seq, r.base_tick].join('/')) {
           await tx.query(
             'update rl_rooms set leader=$1,instance=$2,epoch=$3,lease_until=$4,expires=$5,' +
@@ -323,6 +430,7 @@ export function relay(store: Store, gate?: Gate) {
         frame,
         entries,
         receipts,
+        ...(presence && { presence }),
         saved,
       }
     })

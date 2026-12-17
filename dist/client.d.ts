@@ -30,6 +30,11 @@ export interface Status extends Cursor {
     caughtUp: boolean;
     pending: number;
     repaired: number;
+    /** Present only in rooms with server-side pause enabled. */
+    paused?: boolean;
+    missing?: string[];
+    /** Operation IDs discarded by the server in this exchange. */
+    skipped?: string[];
 }
 type Step = {
     steps?: number;
@@ -77,14 +82,16 @@ export declare class Session<S, C> {
     } | undefined);
     get state(): S;
     get status(): Status;
+    private get activeGeneration();
     get pending(): string[];
     private replace;
-    /** A receipt confirms ordering, not that the domain action was legal. */
+    /** Check status.skipped for terminal pause rejections. Game rules decide legality. */
     send(command: C, id?: string): string;
     /** Removes an unsent/poisoned item, never undoes an already committed event. */
     discard(id: string): void;
     private base;
     private call;
+    private refresh;
     private serial;
     create(initial: S, seats: Record<string, string>, mode?: Mode): Promise<Status>;
     sync(options?: Step): Promise<Status>;
