@@ -4,7 +4,14 @@ export interface Cursor {
     seq: number;
     tick: number;
 }
+export interface Presence {
+    /** Changes when a seat joins or returns after a timeout, independently of the clock lease. */
+    generation: number;
+    missing: string[];
+}
 export interface Operation {
+    /** Captured when enqueued, never refreshed by retries. */
+    generation?: number;
     id: string;
     body: unknown;
 }
@@ -36,6 +43,7 @@ export interface Pull extends RequestBase {
     ops: Operation[];
     takeOver?: boolean;
     toTick?: number;
+    generation?: number;
     checkpoint?: unknown;
 }
 export type Request = Create | Pull;
@@ -56,9 +64,12 @@ export interface Report {
     };
     frame?: Frame;
     entries: Entry[];
+    presence?: Presence;
+    /** seq=0 is a final negative receipt. There is no corresponding journal entry. */
     receipts: {
         id: string;
         seq: number;
+        skipped?: 'paused';
     }[];
     saved: boolean;
 }

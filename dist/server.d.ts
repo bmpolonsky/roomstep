@@ -1,5 +1,5 @@
 import { type Request as Message } from './protocol.js';
-import { type Gate, type Store } from './relay.js';
+import { type Gate, type PresencePolicy, type Store } from './relay.js';
 export * from './relay.js';
 /** PostgreSQL adapter. Transactional advisory locks also serialize simultaneous
  * creates for the same room, where there is no row to lock yet. */
@@ -15,6 +15,7 @@ export interface ServerOptions {
         action: 'create';
     }>) => boolean;
     gate?: Gate;
+    presence?: PresencePolicy;
     validateFrame?: (game: string, state: unknown) => boolean;
 }
 export declare function handler(options: ServerOptions): (req: Request) => Promise<Response>;

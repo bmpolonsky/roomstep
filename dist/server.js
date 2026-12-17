@@ -44,7 +44,7 @@ async function readJson(req) {
     }
 }
 export function handler(options) {
-    const serve = relay(options.store, options.gate);
+    const serve = relay(options.store, options.gate, options.presence);
     return async (req) => {
         const headers = new Headers({ 'cache-control': 'no-store', vary: 'Origin' });
         try {

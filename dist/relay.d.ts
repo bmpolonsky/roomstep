@@ -10,6 +10,14 @@ export interface Store {
     transaction<T>(room: string, fn: (tx: Transaction) => Promise<T>): Promise<T>;
 }
 export type Gate = (game: string, owner: string, seat: string, body: unknown) => boolean;
+export interface PresenceOptions {
+    timeoutMs: number;
+    /** Coalesce heartbeat writes. Detection may occur this much earlier than the last request. */
+    writeIntervalMs?: number;
+    /** Exempt control commands only. The normal authorization gate still runs first. */
+    allowWhilePaused?: Gate;
+}
+export type PresencePolicy = (game: string) => PresenceOptions | undefined;
 /** uid must come from verified authentication, never from the request body. */
-export declare function relay(store: Store, gate?: Gate): (uid: string, msg: Request) => Promise<Report>;
+export declare function relay(store: Store, gate?: Gate, policy?: PresencePolicy): (uid: string, msg: Request) => Promise<Report>;
 export {};

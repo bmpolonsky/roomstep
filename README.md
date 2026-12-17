@@ -68,10 +68,35 @@ Call `close()` when leaving. After the invitation has been redeemed, the same au
 
 - `send(command, id?)` enqueues a command. Retrying an operation with the same ID and body returns its original sequence. The relay rejects reuse of an ID with a different body. During `run()` a new command wakes the polling loop. Use `await session.sync()` to exchange data manually.
 - To persist pending actions across a tab reload, pass `{ store: sessionStorage, partition: userId }` as the fourth constructor argument. Use separate storage keys for separate users. Keep credentials out of commands and snapshots.
-- A receipt confirms journal order. Game rules decide whether to apply an event. Model a contested edit with an expected revision. The optional [table model](src/table.ts) shows per-field conflicts, permissions and resolved dice rolls.
+- A positive sequence number confirms journal order. Game rules decide whether to apply an event. Model a contested edit with an expected revision. The optional [table model](src/table.ts) shows per-field conflicts, permissions and resolved dice rolls.
 - Keep `apply` deterministic and free of external side effects. Record random outcomes or persist the generator state. Change `game` when rules or snapshot formats become incompatible. Only call `advance` through the session. Interpolate graphics separately.
 - Clients recover from the most recent checkpoint and replay its tail. A checkpoint also compacts old command payloads. Deduplication keys survive compaction. Use `sync({ reload: true })` to force recovery.
 - The clock lease lasts 6.5 seconds. In a migrating room the first caught-up participant to claim an expired lease gets a new epoch. The old tab loses authority over time and checkpoints. A relay outage pauses confirmed progress.
+
+## Pause a clocked room on disconnect
+
+By default a room keeps its original clock and delivery rules. To require all invited seats for a particular game, apply [the presence migration](supabase/migrations/202612140001_presence.sql) and enable a server policy. The SQLite example installs the two extra tables on open. A custom SQLite or D1 adapter needs the portable section of the same migration and transactional access to the new tables.
+
+```ts
+import { isObject } from '@bmpolonsky/roomstep'
+import { handler, type PresencePolicy } from '@bmpolonsky/roomstep/server'
+
+const presence: PresencePolicy = game => game === 'duel.v2' ? {
+  timeoutMs: 9500,
+  allowWhilePaused: (_game, _owner, _seat, body) =>
+    isObject(body) && body.type === 'resign',
+} : undefined
+
+const serve = handler({ ...serverOptions, presence })
+```
+
+Use a new game ID when enabling this for an existing game. Upgrade both clients and the relay together. Keep the policy stable for the lifetime of each room. Older clients lack the generation used to distinguish current inputs from delayed retries. If you call the relay directly, pass the policy as the third argument to `relay(store, gate, presence)`.
+
+- Each authenticated exchange refreshes one seat using the transaction clock. Every invited seat is required, including guests who have yet to join. The server checks for missing seats on each exchange. An optional `writeIntervalMs` coalesces heartbeat writes. It defaults to zero and must be shorter than the timeout. With a 3000 ms write interval the last recorded heartbeat can be up to 3 seconds older than the last request.
+- Read `session.status.paused` and `session.status.missing` to show a waiting screen and disable ordinary input. Keep syncing. Clock leases, migration, checkpoints and reconnection continue on pause. The automatic loop discards elapsed pause time. Manual schedulers should reset their elapsed-time accumulator on resume.
+- The server drops ordinary commands while paused. It also drops commands queued before a disconnect or during a pause if delivered after everyone returns. A skipped command clears from the outbox and appears in `status.skipped` for that exchange. Its receipt has `seq: 0` and `skipped: 'paused'`. Accepted and skipped IDs retain their original outcome on retry and count toward the room limit. Skipped commands never reach the game journal.
+- Allow only control messages that remain valid across a disconnect. The standard `gate` always checks authorization. Handle explicit resignation and any ready messages in the game model. If your lobby requires control messages before all seats join, include them in `allowWhilePaused`.
+- Network presence means a seat can reach the server. For games that require a successful first render, also wait for a ready command from each renderer before advancing the simulation. Event-only rooms ignore the policy.
 
 ## Run the relay
 

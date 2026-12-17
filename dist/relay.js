@@ -77,7 +77,36 @@ async function admit(tx, uid, msg) {
         msg.seat,
     ]);
 }
-async function append(tx, r, msg) {
+// Only an admitted seat can refresh its own heartbeat. Sum monotone seat revisions
+// to fence old operations even if a client never observed the pause itself.
+async function observe(tx, msg, creating, { timeoutMs, writeIntervalMs = 0 }) {
+    check(nat(timeoutMs) && nat(writeIntervalMs) && writeIntervalMs < timeoutMs, 'invalid-presence', 500);
+    // A store that batches writes may not see the new seats until commit.
+    const rows = creating && msg.action === 'create'
+        ? [msg.seat, ...Object.keys(msg.seats)].map((seat) => ({ seat, seen: null, revision: null, discarded: 0 }))
+        : await tx.query('select s.seat,p.seen,p.revision,p.discarded from rl_seats s left join rl_presence p ' +
+            'on p.room=s.room and p.seat=s.seat where s.room=$1', [msg.room]);
+    const self = rows.find((row) => row.seat === msg.seat);
+    check(self, 'missing-seat', 500);
+    const away = (row) => row.seen === null || tx.now - Number(row.seen) >= timeoutMs;
+    if (self.seen === null || tx.now - Number(self.seen) >= writeIntervalMs) {
+        if (away(self))
+            self.revision = (self.revision ?? 0) + 1;
+        self.seen = tx.now;
+        await tx.query('insert into rl_presence(room,seat,seen,revision) values ($1,$2,$3,$4) ' +
+            'on conflict(room,seat) do update set seen=excluded.seen,revision=excluded.revision', [msg.room, msg.seat, tx.now, self.revision]);
+    }
+    return {
+        presence: {
+            generation: rows.reduce((sum, row) => sum + (row.revision ?? 0), 0),
+            missing: rows.filter(away).map((row) => row.seat).sort(),
+        },
+        discarded: rows.reduce((sum, row) => sum + (row.discarded ?? 0), 0),
+    };
+}
+async function append(tx, r, msg, observation, allowWhilePaused) {
+    const presence = observation?.presence;
+    let dropped = 0;
     const ids = new Set();
     const receipts = [];
     for (const op of msg.ops) {
@@ -85,17 +114,38 @@ async function append(tx, r, msg) {
         ids.add(op.id);
         const body = json(op.body, MAX_OP);
         const digest = await hash(body);
-        const [old] = await tx.query('select seq,digest from rl_events where room=$1 and seat=$2 and op=$3', [r.id, msg.seat, op.id]);
+        const [old] = await tx.query('select seq,digest from rl_events where room=$1 and seat=$2 and op=$3' +
+            (presence ? ' union all select 0,digest from rl_paused_ops where room=$1 and seat=$2 and op=$3' : ''), [r.id, msg.seat, op.id]);
         if (old) {
             check(old.digest === digest, 'id-reused', 409);
-            receipts.push({ id: op.id, seq: old.seq });
+            receipts.push(old.seq ? { id: op.id, seq: old.seq } : { id: op.id, seq: 0, skipped: 'paused' });
             continue;
         }
-        check(r.head < 250_000, 'room-full', 409);
+        // Both kinds of receipts share the existing room storage budget.
+        check(r.head + (observation?.discarded ?? 0) + dropped < 250_000, 'room-full', 409);
+        if (presence &&
+            (presence.missing.length || op.generation !== presence.generation) &&
+            !allowWhilePaused?.(r.game, r.owner, msg.seat, op.body)) {
+            await tx.query('insert into rl_paused_ops(room,seat,op,digest) values ($1,$2,$3,$4)', [
+                r.id,
+                msg.seat,
+                op.id,
+                digest,
+            ]);
+            dropped++;
+            receipts.push({ id: op.id, seq: 0, skipped: 'paused' });
+            continue;
+        }
         const seq = ++r.head;
         await tx.query('insert into rl_events(room,seq,tick,seat,op,digest,payload) values ($1,$2,$3,$4,$5,$6,$7)', [r.id, seq, r.tick, msg.seat, op.id, digest, body]);
         receipts.push({ id: op.id, seq });
     }
+    if (dropped)
+        await tx.query('update rl_presence set discarded=discarded+$1 where room=$2 and seat=$3', [
+            dropped,
+            r.id,
+            msg.seat,
+        ]);
     return receipts;
 }
 /** Check the proposed snapshot describes an actual prefix, even if another
@@ -137,7 +187,7 @@ function validate(msg) {
     check(msg.toTick === undefined || nat(msg.toTick), 'bad-tick');
 }
 /** uid must come from verified authentication, never from the request body. */
-export function relay(store, gate) {
+export function relay(store, gate, policy) {
     return async (uid, msg) => {
         check(key(uid), 'unauthorized', 401);
         validate(msg);
@@ -152,8 +202,12 @@ export function relay(store, gate) {
             let receipts = [];
             const cur = msg.action === 'sync' ? msg.cursor : null;
             const owns = () => r.leader === msg.seat && r.instance === msg.instance && Number(r.lease_until) > tx.now;
-            if (msg.action === 'sync') {
+            if (msg.action === 'sync')
                 await admit(tx, uid, msg);
+            const options = r.clock ? policy?.(r.game) : undefined;
+            const observation = options && (await observe(tx, msg, !old, options));
+            const presence = observation?.presence;
+            if (msg.action === 'sync') {
                 check(!cur || (cur.seq <= r.head && cur.tick <= r.tick), 'cursor-ahead', 409);
                 const before = [r.head, r.tick, r.epoch, r.lease_until, r.base_seq, r.base_tick].join('/');
                 // The old leader cannot extend its lease after expiry. Claiming a new
@@ -163,7 +217,8 @@ export function relay(store, gate) {
                         saved = await checkpoint(tx, r, cur, msg.checkpoint);
                     if (msg.toTick !== undefined) {
                         check(r.clock && msg.toTick >= cur.tick && msg.toTick - cur.tick <= MAX_SKIP, 'bad-advance');
-                        r.tick = Math.max(r.tick, msg.toTick);
+                        if (!presence || (!presence.missing.length && msg.generation === presence.generation))
+                            r.tick = Math.max(r.tick, msg.toTick);
                     }
                     if (Number(r.lease_until) - tx.now <= (LEASE * 2) / 3 && cur.seq >= r.base_seq)
                         r.lease_until = tx.now + LEASE;
@@ -181,7 +236,7 @@ export function relay(store, gate) {
                 if (gate)
                     for (const op of msg.ops)
                         check(isObject(op) && gate(r.game, r.owner, msg.seat, op.body), 'forbidden-command', 403);
-                receipts = await append(tx, r, msg);
+                receipts = await append(tx, r, msg, observation, options?.allowWhilePaused);
                 if (before !== [r.head, r.tick, r.epoch, r.lease_until, r.base_seq, r.base_tick].join('/')) {
                     await tx.query('update rl_rooms set leader=$1,instance=$2,epoch=$3,lease_until=$4,expires=$5,' +
                         'head=$6,tick=$7,base_seq=$8,base_tick=$9,digest=$10 where id=$11', [
@@ -232,6 +287,7 @@ export function relay(store, gate) {
                 frame,
                 entries,
                 receipts,
+                ...(presence && { presence }),
                 saved,
             };
         });

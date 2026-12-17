@@ -67,6 +67,11 @@ export class Session {
             pending: this.queue.length,
             caughtUp: !!r && !this.reload && this.seq === r.head.seq && this.tick === r.head.tick,
             repaired: this.repairs,
+            ...(r?.presence && {
+                paused: r.presence.missing.length > 0,
+                missing: [...r.presence.missing],
+                skipped: r.receipts.filter((a) => a.skipped).map((a) => a.id),
+            }),
         };
     }
     get pending() {
@@ -76,7 +81,7 @@ export class Session {
         this.persistence?.store.setItem(this.storageKey, JSON.stringify(ops));
         this.queue = ops;
     }
-    /** A receipt confirms ordering, not that the domain action was legal. */
+    /** Check status.skipped for terminal pause rejections. Game rules decide legality. */
     send(command, id = token()) {
         check(!this.closed && key(id), 'bad-operation');
         const body = JSON.parse(json(command, MAX_OP));
@@ -86,7 +91,11 @@ export class Session {
             check(json(existing.body) === json(body), 'id-reused', 409);
         else {
             check(this.queue.length < 256, 'outbox-full', 409);
-            this.replace([...this.queue, { id, body }]);
+            const op = { id, body };
+            const presence = this.last?.presence;
+            if (presence && !presence.missing.length)
+                op.generation = presence.generation;
+            this.replace([...this.queue, op]);
             this.wake?.();
         }
         return id;
@@ -142,7 +151,10 @@ export class Session {
             };
             if (!this.last && this.member.invitation)
                 req.invitation = this.member.invitation;
-            if (canLead && count)
+            const presence = this.last?.presence;
+            if (presence)
+                req.generation = presence.generation;
+            if (canLead && count && !presence?.missing.length)
                 req.toTick = this.tick + count;
             if (canLead && options.checkpoint)
                 req.checkpoint = this.model.encode(this.state);
@@ -245,17 +257,20 @@ export class Session {
                 return;
             timer = undefined;
             const now = Date.now(), prev = this.status;
-            const steps = this.model.advance && prev.mine && prev.caughtUp
+            const steps = this.model.advance && prev.mine && prev.caughtUp && !prev.paused
                 ? Math.max(0, Math.min(MAX_SKIP, Math.floor((now - clock) / step)))
                 : 0;
             let wait = period;
             try {
                 const due = now - this.savedAt >= (options.checkpointMs ?? 15000);
                 const dirty = prev.seq !== (this.last?.base.seq ?? 0) || prev.tick !== (this.last?.base.tick ?? 0);
+                const generation = this.last?.presence?.generation;
                 const next = await this.sync({ steps, checkpoint: due && dirty, takeOver: options.takeOver });
                 if (stopped || this.closed)
                     return;
-                if (!prev.mine || !next.mine || steps === MAX_SKIP || prev.epoch !== next.epoch)
+                if (prev.paused || next.paused || generation !== this.last?.presence?.generation)
+                    clock = Date.now();
+                else if (!prev.mine || !next.mine || steps === MAX_SKIP || prev.epoch !== next.epoch)
                     clock = now;
                 else
                     clock += steps * step;
